@@ -7,24 +7,26 @@ import os
 import rosbag
 from rospy.rostime import Time
 
-def update_header_stamp(msg, new_t):
-    """
-    msg.header.stamp を new_t に更新する。
-    TFMessage 内部の transform.header.stamp も更新する。
+def time_from_nsec(nsec):
+    """浮動小数点を経由せず、ナノ秒精度でROS時刻を作る。"""
+    secs, nsecs = divmod(nsec, 1_000_000_000)
+    return Time(secs, nsecs)
 
-    /tf_static を更新したくない場合は、呼び出し側で除外する。
-    """
-    try:
-        if hasattr(msg, 'header') and hasattr(msg.header, 'stamp'):      
-            msg.header.stamp = new_t
 
-        if hasattr(msg, 'transforms'):
-            for tr in msg.transforms:
-                if hasattr(tr, 'header') and hasattr(tr.header, 'stamp'):
-                    tr.header.stamp = new_t
+def reflect_time(old_t, source_end, output_start):
+    """共通の基準で時刻を反転する: output_start + source_end - old_t。"""
+    return time_from_nsec(
+        output_start.to_nsec() + source_end.to_nsec() - old_t.to_nsec()
+    )
 
-    except Exception:
-        pass
+
+def message_headers(msg):
+    """通常メッセージとTFMessageのheaderを列挙する。"""
+    if hasattr(msg, "header") and hasattr(msg.header, "stamp"):
+        yield msg.header
+    for transform in getattr(msg, "transforms", []):
+        if hasattr(transform, "header") and hasattr(transform.header, "stamp"):
+            yield transform.header
 
 def update_velodyne_scan_stamp_preserve_order(msg, new_t):
     """
@@ -47,8 +49,8 @@ def update_velodyne_scan_stamp_preserve_order(msg, new_t):
 
         for pkt in msg.packets:
             if hasattr(pkt, "stamp"):
-                offset = (pkt.stamp - old_header_t).to_sec()
-                pkt.stamp = Time.from_sec(new_t.to_sec() + offset)
+                offset = pkt.stamp.to_nsec() - old_header_t.to_nsec()
+                pkt.stamp = time_from_nsec(new_t.to_nsec() + offset)
 
     except Exception as e:
         print(f"[WARN] Failed to update VelodyneScan packet stamps: {e}")
@@ -95,62 +97,17 @@ def open_outbag(path, compression):
     
     return rosbag.Bag(path, "w")
 
-def make_roundtrip_header_time(topic, msg, topic_end_header_time, fallback_t):
+def reverse_message_stamps(topic, msg, header_end, output_header_start):
     """
-    round-trip rosbag の復路用 header.stamp を作る。
-
-    h_new = h_end_topic + (h_end_topic - h_old)
-
-    これにより、往路の各トピックの最後のheader時刻から、
-    復路のheader時刻が単調増加するように作られる。
+    全トピック共通の基準でheaderを反転する。
+    TF内の各時刻も個別に変換し、Velodyneのスキャン内相対時刻は保持する。
     """
-    if (
-        topic in topic_end_header_time and
-        hasattr(msg, "header") and
-        hasattr(msg.header, "stamp")
-    ):
-        old_h = msg.header.stamp
-        end_h = topic_end_header_time[topic]
-        return Time.from_sec(end_h.to_sec() + (end_h - old_h).to_sec())
-
-    return fallback_t
-
-def make_reverse_only_header_time(
-    topic,
-    msg,
-    topic_start_header_time,
-    topic_end_header_time,
-    fallback_t
-):
-    """
-    reverse-only rosbag の header.stamp を作る。
-
-    h_new = h_start_topic + (h_end_topic - h_old)
-
-    元トピックの最後のメッセージが、reverse-only bag の先頭側に来る。
-    header.stamp は元の選択区間の開始時刻付近から単調増加する。
-    """
-    if (
-        topic in topic_start_header_time and
-        topic in topic_end_header_time and
-        hasattr(msg, "header") and
-        hasattr(msg.header, "stamp")
-    ):
-        old_h = msg.header.stamp
-        start_h = topic_start_header_time[topic]
-        end_h = topic_end_header_time[topic]
-        return Time.from_sec(start_h.to_sec() + (end_h - old_h).to_sec())
-
-    return fallback_t
-
-def update_message_stamp_by_topic(topic, msg, new_header_t):
-    """
-    topicに応じて message内部のstampを更新する。
-    """
-    if topic == "/velodyne_packets":
+    if topic == "/velodyne_packets" and hasattr(msg, "header"):
+        new_header_t = reflect_time(msg.header.stamp, header_end, output_header_start)
         return update_velodyne_scan_stamp_preserve_order(msg, new_header_t)
 
-    update_header_stamp(msg, new_header_t)
+    for header in message_headers(msg):
+        header.stamp = reflect_time(header.stamp, header_end, output_header_start)
     return msg
     
 def read_selected_messages(args):
@@ -209,25 +166,28 @@ def read_selected_messages(args):
 
     return messages, bag_first_time, t_start, t_end
 
-def analyze_topic_times(messages):
+def analyze_message_times(messages, static_topics):
     """
-    各トピックの最初・最後のheader.stampと、
-    各トピックの最後のindexを記録する。
+    静的トピックを除く全headerの共通時刻範囲と、各トピックの最終indexを得る。
+    bag時刻とheader時刻は別々の時間軸として扱う。
     """
-    topic_start_header_time = {}
-    topic_end_header_time = {}
+    header_start = None
+    header_end = None
     topic_last_index = {}
 
     for i, (topic, msg, t) in enumerate(messages):
         topic_last_index[topic] = i
 
-        if hasattr(msg, "header") and hasattr(msg.header, "stamp"):
-            if topic not in topic_start_header_time:
-                topic_start_header_time[topic] = msg.header.stamp
+        if topic in static_topics:
+            continue
+        for header in message_headers(msg):
+            stamp = header.stamp
+            if header_start is None or stamp < header_start:
+                header_start = stamp
+            if header_end is None or stamp > header_end:
+                header_end = stamp
 
-            topic_end_header_time[topic] = msg.header.stamp
-
-    return topic_start_header_time, topic_end_header_time, topic_last_index
+    return header_start, header_end, topic_last_index
 
 def write_static_topics_once(outbag, messages, static_topics, write_time):
     """
@@ -263,7 +223,7 @@ def write_reverse_part_for_roundtrip(
     outbag,
     messages,
     t_end,
-    topic_end_header_time,
+    header_end,
     topic_last_index,
     imu_topic,
     reverse_imu,
@@ -291,21 +251,12 @@ def write_reverse_part_for_roundtrip(
 
         # round-trip の復路 bag 時刻
         # 往路終了 t_end の後ろに接続する
-        new_bag_sec = t_end.to_sec() + (t_end - t).to_sec()
-        new_bag_t = Time.from_sec(new_bag_sec)
-
-        # round-trip の復路 header.stamp
-        new_header_t = make_roundtrip_header_time(
-            topic,
-            out_msg,
-            topic_end_header_time,
-            new_bag_t
-        )
+        new_bag_t = reflect_time(t, t_end, t_end)
 
         if topic == imu_topic:
             out_msg = reverse_imu_msg(out_msg, reverse_imu)
 
-        out_msg = update_message_stamp_by_topic(topic, out_msg, new_header_t)
+        out_msg = reverse_message_stamps(topic, out_msg, header_end, header_end)
 
         outbag.write(topic, out_msg, new_bag_t)
         count += 1
@@ -317,8 +268,8 @@ def write_reverse_only_bag(
     messages,
     t_start,
     t_end,
-    topic_start_header_time,
-    topic_end_header_time,
+    header_start,
+    header_end,
     imu_topic,
     reverse_imu,
     static_topics
@@ -347,23 +298,12 @@ def write_reverse_only_bag(
 
         # reverse-only の bag 時刻
         # 元の t_end が出力bagの t_start に対応する
-        new_bag_sec = t_start.to_sec() + (t_end - t).to_sec()
-        new_bag_t = Time.from_sec(new_bag_sec)
-
-        # reverse-only の header.stamp
-        # 各トピックのheader時刻も選択区間の開始側から単調増加するようにする
-        new_header_t = make_reverse_only_header_time(
-            topic,
-            out_msg,
-            topic_start_header_time,
-            topic_end_header_time,
-            new_bag_t
-        )
+        new_bag_t = reflect_time(t, t_end, t_start)
 
         if topic == imu_topic:
             out_msg = reverse_imu_msg(out_msg, reverse_imu)
 
-        out_msg = update_message_stamp_by_topic(topic, out_msg, new_header_t)
+        out_msg = reverse_message_stamps(topic, out_msg, header_end, header_start)
 
         outbag.write(topic, out_msg, new_bag_t)
         count += 1
@@ -401,11 +341,33 @@ def derive_output_paths(args):
 
     return roundtrip_path, reverse_only_path
 
+
+def validate_output_paths(input_path, output_paths):
+    """入力と出力、出力同士が同一ファイルを指す場合は書き込み前に拒否する。"""
+    paths = [("入力", input_path)]
+    for output_path in output_paths:
+        resolved = os.path.realpath(output_path)
+        for label, previous in paths:
+            same = resolved == os.path.realpath(previous)
+            if not same:
+                try:
+                    same = os.path.samefile(output_path, previous)
+                except FileNotFoundError:
+                    # まだ作成されていない出力はrealpathの比較だけで判定する。
+                    pass
+            if same:
+                raise ValueError(
+                    f"出力先が{label}ファイルと重複しています: "
+                    f"{output_path} ({previous})"
+                )
+        paths.append(("別の出力", output_path))
+
+
 def create_roundtrip_bag(
     output_path,
     messages,
     t_end,
-    topic_end_header_time,
+    header_end,
     topic_last_index,
     args
 ):
@@ -425,7 +387,7 @@ def create_roundtrip_bag(
             outbag=outbag,
             messages=messages,
             t_end=t_end,
-            topic_end_header_time=topic_end_header_time,
+            header_end=header_end,
             topic_last_index=topic_last_index,
             imu_topic=args.imu_topic,
             reverse_imu=args.reverse_imu,
@@ -442,8 +404,8 @@ def create_reverse_only_bag(
     messages,
     t_start,
     t_end,
-    topic_start_header_time,
-    topic_end_header_time,
+    header_start,
+    header_end,
     args
 ):
     print(f"[INFO] Creating reverse-only rosbag: {output_path}")
@@ -457,8 +419,8 @@ def create_reverse_only_bag(
             messages=messages,
             t_start=t_start,
             t_end=t_end,
-            topic_start_header_time=topic_start_header_time,
-            topic_end_header_time=topic_end_header_time,
+            header_start=header_start,
+            header_end=header_end,
             imu_topic=args.imu_topic,
             reverse_imu=args.reverse_imu,
             static_topics=static_topics
@@ -549,6 +511,17 @@ def main():
     
     args = parser.parse_args()
 
+    roundtrip_path, reverse_only_path = derive_output_paths(args)
+    output_paths = []
+    if args.mode in ["roundtrip", "both"]:
+        output_paths.append(roundtrip_path)
+    if args.mode in ["reverse_only", "both"]:
+        output_paths.append(reverse_only_path)
+    try:
+        validate_output_paths(args.input, output_paths)
+    except (ValueError, OSError) as e:
+        parser.error(str(e))
+
     print(f"[INFO] input : {args.input}")
     print(f"[INFO] mode  : {args.mode}")
     print(f"[INFO] skip topics  : {set(args.skip_topics)}")
@@ -560,10 +533,10 @@ def main():
     messages, bag_first_time, t_start, t_end = read_selected_messages(args)
 
     (
-        topic_start_header_time,
-        topic_end_header_time,
+        header_start,
+        header_end,
         topic_last_index
-    ) = analyze_topic_times(messages)
+    ) = analyze_message_times(messages, set(args.static_topics))
 
     duration = (t_end - t_start).to_sec()
 
@@ -579,14 +552,12 @@ def main():
     else:
         print("[INFO] requested end offset  : bag end")
 
-    roundtrip_path, reverse_only_path = derive_output_paths(args)
-
     if args.mode in ["roundtrip", "both"]:
         create_roundtrip_bag(
             output_path=roundtrip_path,
             messages=messages,
             t_end=t_end,
-            topic_end_header_time=topic_end_header_time,
+            header_end=header_end,
             topic_last_index=topic_last_index,
             args=args
         )
@@ -597,8 +568,8 @@ def main():
             messages=messages,
             t_start=t_start,
             t_end=t_end,
-            topic_start_header_time=topic_start_header_time,
-            topic_end_header_time=topic_end_header_time,
+            header_start=header_start,
+            header_end=header_end,
             args=args
         )
 

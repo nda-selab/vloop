@@ -142,6 +142,8 @@ python3 reverse_rosbag_roundtrip.py \
 
 ## Output File Names
 
+入力と出力，または2つの出力が同じファイルを指す指定は，bagを開く前にエラーとする．相対パス，シンボリックリンク，既存ファイルのハードリンクによる重複も検出する．
+
 ### Single mode
 
 `roundtrip`または`reverse_only`を単独で使用する場合は，`--output`で出力先を指定できる．
@@ -193,6 +195,10 @@ python3 reverse_rosbag_roundtrip.py \
 
 ## Timestamp Conversion
 
+静的トピックを除いた選択区間内の全トピックから，共通の最小header時刻 $`h_{\mathrm{start}}`$ と最大header時刻 $`h_{\mathrm{end}}`$ を求める．TFメッセージ内の各transformのheaderも対象とする．Velodyneのpacket時刻は，スキャン内の相対時刻を保持するため，この範囲の算出には使用しない．
+
+全トピックに同一の反転式を適用することで，元の同時刻は変換後も同時刻となり，センサ間の時間差は符号だけが反転する．各センサのheader時刻は共通の時計に基づくことを前提とする．bag時刻とheader時刻の基準が異なる場合も，それぞれ独立した共通範囲で変換する．時刻の計算には整数ナノ秒を使用する．
+
 ## Round-Trip Bag
 
 round-trip bagでは，選択区間のメッセージを元の順序・時刻のまま往路として書き込み，その後ろに逆順のメッセージを仮想復路として接続する．
@@ -211,7 +217,7 @@ t_{\mathrm{end}}-t
 
 これにより，元の終端側のメッセージから順に，往路終端の後ろへ単調増加する時刻で配置される．
 
-各トピックの `header.stamp` についても，そのトピックの終端header時刻 $`h_{\mathrm{end}}`$ を基準に変換する．
+各トピックの`header.stamp`は，全トピック共通の終端header時刻 $`h_{\mathrm{end}}`$ を基準に変換する．TF内の各headerも，それぞれの元時刻に同じ式を適用する．
 
 ```math
 h_{\mathrm{new}}
@@ -245,7 +251,7 @@ t_{\mathrm{end}}-t
 \right)
 ```
 
-各トピックの`header.stamp`は，そのトピックの開始・終了header時刻を使って次のように変換する．
+各トピックの`header.stamp`は，全トピック共通の開始・終了header時刻を使って次のように変換する．TF内の各headerにも同じ式を適用する．
 
 ```math
 h_{\mathrm{new}}
@@ -407,6 +413,16 @@ reverse-only bagでは，選択区間内に存在する静的トピックのメ�
 LZ4を利用できない場合，スクリプトは警告を表示し，圧縮なしへフォールバックする．
 
 BZ2でエラーが発生した場合は自動フォールバックしないため，環境を確認するか`none`を指定する必要がある．
+
+## Tests
+
+ROS 1と`sensor_msgs`，`geometry_msgs`，`tf2_msgs`，`velodyne_msgs`をPythonから読み込める環境で，リポジトリのルートから実行する．
+
+```bash
+python3 -B -m unittest discover -s reverse/tests -v
+```
+
+一時ディレクトリに生成したbagで，共通時刻基準による反転，TFの時刻，Velodyneのパケット順序と相対時刻，往路・静的トピックの保持を検証する．入力・出力パスの重複とリンク経由の重複も検証する．
 
 ## Command-Line Options
 
