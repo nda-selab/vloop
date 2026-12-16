@@ -26,7 +26,7 @@
 ## File
 
 ```text
-reverse_rosbag_roundtrip.py
+reverse_rosbag_scanwise.py
 ```
 
 ## Requirements
@@ -44,7 +44,7 @@ ROS Melodicなどを使用する場合も，Python 3からROSの`rosbag`およ�
 基本形式：
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input INPUT_BAG \
   --mode MODE
 ```
@@ -65,7 +65,7 @@ python3 reverse_rosbag_roundtrip.py \
 例えば，入力bag開始から75秒間を使用する場合：
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input input.bag \
   --mode both \
   --start-offset 0 \
@@ -75,7 +75,7 @@ python3 reverse_rosbag_roundtrip.py \
 入力bag開始から30秒後から75秒後までを使用する場合：
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input input.bag \
   --mode both \
   --start-offset 30 \
@@ -105,14 +105,14 @@ python3 reverse_rosbag_roundtrip.py \
 `roundtrip`または`reverse_only`を単独で使用する場合は，`--output`で出力先を指定できる．
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input input.bag \
   --mode roundtrip \
   --output output/sequence_roundtrip.bag
 ```
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input input.bag \
   --mode reverse_only \
   --output output/sequence_reverse_only.bag
@@ -123,7 +123,7 @@ python3 reverse_rosbag_roundtrip.py \
 `both`では，それぞれの出力先を指定する．
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input input.bag \
   --mode both \
   --output-roundtrip output/sequence_roundtrip.bag \
@@ -137,7 +137,7 @@ python3 reverse_rosbag_roundtrip.py \
 ```bash
 mkdir -p generated_bags
 
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input data/subt_multifloor.bag \
   --mode both \
   --start-offset 0 \
@@ -323,7 +323,7 @@ IMU値を変更しない場合：
 独自に指定する例：
 
 ```bash
-python3 reverse_rosbag_roundtrip.py \
+python3 reverse_rosbag_scanwise.py \
   --input input.bag \
   --mode roundtrip \
   --skip-topics /clock /rosout /rosout_agg /diagnostics
