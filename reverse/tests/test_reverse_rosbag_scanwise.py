@@ -18,8 +18,8 @@ from tf2_msgs.msg import TFMessage
 from velodyne_msgs.msg import VelodynePacket, VelodyneScan
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "reverse_rosbag_roundtrip.py"
-SPEC = importlib.util.spec_from_file_location("reverse_rosbag_roundtrip", SCRIPT)
+SCRIPT = Path(__file__).resolve().parents[1] / "reverse_rosbag_scanwise.py"
+SPEC = importlib.util.spec_from_file_location("reverse_rosbag_scanwise", SCRIPT)
 generator = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(generator)
 
