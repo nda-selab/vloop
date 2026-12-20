@@ -1,0 +1,28 @@
+trajectory:
+  node_step: 5   # 最適化対象ノードの間引き間隔
+
+solver:
+  method: trf    # 非線形最小二乗法法の解法
+  loss: huber    # 損失関数
+  f_scale: 1.0   # ロバスト損失のスケール
+  max_nfev: 100  # 最大関数評価回数
+  verbose: 2
+
+forward_relative:     # 往路相対拘束
+  sigma_pos: 0.05     # 位置拘束の標準偏差（m）
+  sigma_rot_deg: 1.0  # 姿勢拘束の標準偏差（deg）
+
+reverse_relative:     # 復路相対拘束
+  sigma_pos: 0.20
+  sigma_rot_deg: 3.0
+
+absolute:             # 絶対拘束（非分割型のみ使用）
+  use_position: true
+  use_rotation: true
+  sigma_pos: 0.30
+  sigma_rot_deg: 10.0
+
+virtual_loop:         # 仮想ループ拘束
+  enabled: false
+  sigma_pos: 0.50
+  sigma_rot_deg: 10.0
