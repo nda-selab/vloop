@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 import argparse
+from pathlib import Path
+import yaml
 import numpy as np
 import pandas as pd
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 from scipy.optimize import least_squares
 from time_alignment import load_time_metadata, restore_original_time
+
+
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "config" / "optimization.yaml"
 
 
 REQUIRED_COLUMNS = [
@@ -470,159 +475,147 @@ def compute_absolute_error_dataframe(
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description=(
-            "同一座標系で接続されたroundtrip CSVを用いて、"
-            "relative-pose constraints と absolute correspondence constraints により "
-            "forward trajectory を最適化する。"
-        )
-    )
+    parser = argparse.ArgumentParser(description="往路軌跡の最適化")
 
-    parser.add_argument("--roundtrip-csv", required=True, help="往路+仮想復路を接続してSLAMした /Odometry CSV")
-    parser.add_argument("--output-prefix", default="optimized_roundtrip", help="出力CSVのprefix")
-    parser.add_argument("--time-metadata", help="reverse.bag.json (absolute ROS timestamps)")
+    parser.add_argument("--mode", choices=["split", "roundtrip"], required=True)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
 
-    parser.add_argument(
-        "--split-time",
-        type=float,
-        default=None,
-        help="forward segment と reverse segment の分割時刻。未指定なら時刻範囲の中央。"
-    )
+    parser.add_argument("--forward-csv")
+    parser.add_argument("--reverse-csv")
+    parser.add_argument("--roundtrip-csv")
+    parser.add_argument("--output-prefix", default=None)
+    parser.add_argument("--time-metadata")
 
-    parser.add_argument(
-        "--split-index",
-        type=int,
-        default=None,
-        help="forward segment と reverse segment の分割index。指定した場合、split-timeより優先。"
-    )
-
-    parser.add_argument(
-        "--node-step",
-        type=int,
-        default=5,
-        help="最適化に使うノード間引き間隔。1なら全点使用。大きいほど軽い。"
-    )
-
-    parser.add_argument(
-        "--sigma-fwd-pos",
-        type=float,
-        default=0.05,
-        help="forward相対位置拘束の標準偏差[m]。小さいほど強い。"
-    )
-
-    parser.add_argument(
-        "--sigma-fwd-rot-deg",
-        type=float,
-        default=1.0,
-        help="forward相対姿勢拘束の標準偏差[deg]。小さいほど強い。"
-    )
-
-    parser.add_argument(
-        "--sigma-rev-pos",
-        type=float,
-        default=0.20,
-        help="reverse相対位置拘束の標準偏差[m]。大きいほど弱い。"
-    )
-
-    parser.add_argument(
-        "--sigma-rev-rot-deg",
-        type=float,
-        default=3.0,
-        help="reverse相対姿勢拘束の標準偏差[deg]。大きいほど弱い。"
-    )
-
-    parser.add_argument(
-        "--no-abs",
-        action="store_true",
-        help="対応する往復ノード間の絶対位置姿勢拘束を使わない。"
-    )
-
-    parser.add_argument(
-        "--abs-position-only",
-        action="store_true",
-        help="絶対拘束で位置のみを使い、姿勢拘束を使わない。"
-    )
-
-    parser.add_argument(
-        "--sigma-abs-pos",
-        type=float,
-        default=0.30,
-        help="対応ノード間の絶対位置拘束の標準偏差[m]。小さいほど強い。"
-    )
-
-    parser.add_argument(
-        "--sigma-abs-rot-deg",
-        type=float,
-        default=10.0,
-        help="対応ノード間の絶対姿勢拘束の標準偏差[deg]。大きいほど弱い。"
-    )
-
-    parser.add_argument(
-        "--use-loop",
-        action="store_true",
-        help="reverse trajectory由来のvirtual loop constraintを追加する。"
-    )
-
-    parser.add_argument(
-        "--sigma-loop-pos",
-        type=float,
-        default=0.50,
-        help="virtual loop constraintの位置標準偏差[m]。大きいほど弱い。"
-    )
-
-    parser.add_argument(
-        "--sigma-loop-rot-deg",
-        type=float,
-        default=10.0,
-        help="virtual loop constraintの姿勢標準偏差[deg]。大きいほど弱い。"
-    )
-
-    parser.add_argument(
-        "--max-nfev",
-        type=int,
-        default=100,
-        help="least_squaresの最大反復回数。"
-    )
-
+    parser.add_argument("--reverse-time-mode", choices=["invert", "as_is"], default="invert")
+    parser.add_argument("--split-time", type=float)
+    parser.add_argument("--split-index", type=int)
     args = parser.parse_args()
 
-    sigma_fwd_rot = np.deg2rad(args.sigma_fwd_rot_deg)
-    sigma_rev_rot = np.deg2rad(args.sigma_rev_rot_deg)
-    sigma_abs_rot = np.deg2rad(args.sigma_abs_rot_deg)
-    sigma_loop_rot = np.deg2rad(args.sigma_loop_rot_deg)
+    is_roundtrip = args.mode == "roundtrip"
 
-    print(f"[INFO] roundtrip csv: {args.roundtrip_csv}")
+    # 入力引数の確認
+    if is_roundtrip:
+        if not args.roundtrip_csv:
+            parser.error("roundtrip requires --roundtrip-csv")
+
+        if args.forward_csv or args.reverse_csv or args.reverse_time_mode != "invert":
+            parser.error("forward/reverse CSV and as_is are split-only options")
+
+    else:
+        if not args.forward_csv or not args.reverse_csv:
+            parser.error("split requires --forward-csv and --reverse-csv")
+
+        if args.roundtrip_csv or args.split_time is not None or args.split_index is not None:
+            parser.error("roundtrip CSV and split boundary options are roundtrip-only")
+
+    if args.time_metadata and args.reverse_time_mode == "as_is":
+        parser.error("--time-metadata and as_is cannot be used together")
+
+    if args.output_prefix is None:
+        args.output_prefix = (
+            "optimized_roundtrip"
+            if is_roundtrip else "optimized_relative"
+        )
+
+    # ==================================================
+    # 設定ファイルの読み込み
+    # ==================================================
+
+    with args.config.open(encoding="utf-8") as file:
+        config = yaml.safe_load(file)
+
+    solver = config["solver"]
+    fwd_cfg = config["forward_relative"]
+    rev_cfg = config["reverse_relative"]
+    abs_cfg = config["absolute"]
+    loop_cfg = config["virtual_loop"]
+    node_step = int(config["trajectory"]["node_step"])
+    sigma_fwd_pos = float(fwd_cfg["sigma_pos"])
+    sigma_fwd_rot = np.deg2rad(fwd_cfg["sigma_rot_deg"])
+    sigma_rev_pos = float(rev_cfg["sigma_pos"])
+    sigma_rev_rot = np.deg2rad(rev_cfg["sigma_rot_deg"])
+    sigma_abs_pos = float(abs_cfg["sigma_pos"])
+    sigma_abs_rot = np.deg2rad(abs_cfg["sigma_rot_deg"])
+    sigma_loop_pos = float(loop_cfg["sigma_pos"])
+    sigma_loop_rot = np.deg2rad(loop_cfg["sigma_rot_deg"])
+    use_abs = is_roundtrip and abs_cfg["use_position"]
+    use_abs_rot = use_abs and abs_cfg["use_rotation"]
+    use_loop = loop_cfg["enabled"]
+
+    sigmas = [
+        sigma_fwd_pos, sigma_fwd_rot,
+        sigma_rev_pos, sigma_rev_rot,
+        sigma_abs_pos, sigma_abs_rot,
+        sigma_loop_pos, sigma_loop_rot
+    ]
+
+    if not np.all(np.isfinite(sigmas)) or np.any(np.asarray(sigmas) <= 0):
+        raise ValueError("拘束の標準偏差は正の有限値にしてください")
+
+    if node_step < 1:
+        raise ValueError("node_stepは1以上にしてください")
+
+    # 実際に使用する拘束設定を記録
+    abs_cfg["use_position"] = bool(use_abs)
+    abs_cfg["use_rotation"] = bool(use_abs_rot)
+
+    print(f"[INFO] mode: {args.mode}")
+    print(f"[INFO] config: {args.config}")
     print(f"[INFO] output prefix: {args.output_prefix}")
 
-    rt_df = load_trajectory_csv(args.roundtrip_csv)
+    # ==================================================
+    # 入力軌跡の読み込み
+    # ==================================================
 
-    metadata = load_time_metadata(args.time_metadata) if args.time_metadata else None
-    split_time = args.split_time
-    if metadata is not None and split_time is None and args.split_index is None:
-        split_time = metadata["forward_end_ns"] / 1e9
-    fwd_df, rev_raw_df = split_roundtrip(
-        rt_df,
-        split_time=split_time,
-        split_index=args.split_index
+    metadata = (
+        load_time_metadata(args.time_metadata)
+        if args.time_metadata else None
     )
+
+    if is_roundtrip:
+        rt_df = load_trajectory_csv(args.roundtrip_csv)
+        split_time = args.split_time
+
+        if metadata is not None and split_time is None and args.split_index is None:
+            split_time = metadata["forward_end_ns"] / 1e9
+
+        fwd_df, rev_raw_df = split_roundtrip(
+            rt_df,
+            split_time,
+            args.split_index
+        )
+
+    else:
+        fwd_df = load_trajectory_csv(args.forward_csv)
+        rev_raw_df = load_trajectory_csv(args.reverse_csv)
+
+    if len(fwd_df) < 2 or len(rev_raw_df) < 2:
+        raise RuntimeError("往路・復路の軌跡点数が不足しています")
+
+    # ==================================================
+    # 時刻対応
+    # ==================================================
 
     fwd_df["orig_timestamp"] = fwd_df["timestamp"]
 
-    rev_df = add_reverse_orig_timestamp(
-        reverse_df=rev_raw_df,
-        forward_df=fwd_df,
-        metadata=metadata
-    )
+    if args.reverse_time_mode == "as_is":
+        rev_df = rev_raw_df.copy()
+        rev_df["orig_timestamp"] = rev_df["timestamp"]
 
-    print(f"[INFO] roundtrip samples: {len(rt_df)}")
-    print(f"[INFO] forward samples: {len(fwd_df)}")
-    print(f"[INFO] reverse samples: {len(rev_df)}")
+    else:
+        rev_df = add_reverse_orig_timestamp(
+            reverse_df=rev_raw_df,
+            forward_df=fwd_df,
+            metadata=metadata
+        )
 
     print(f"[INFO] forward timestamp range: "
-          f"{fwd_df['orig_timestamp'].min():.9f} -> {fwd_df['orig_timestamp'].max():.9f}")
+          f"{fwd_df['orig_timestamp'].min():.9f} -> "
+          f"{fwd_df['orig_timestamp'].max():.9f}")
 
     print(f"[INFO] reverse orig timestamp range: "
-          f"{rev_df['orig_timestamp'].min():.9f} -> {rev_df['orig_timestamp'].max():.9f}")
+          f"{rev_df['orig_timestamp'].min():.9f} -> "
+          f"{rev_df['orig_timestamp'].max():.9f}")
 
     # 共通時刻範囲を使う
     overlap_min = max(
@@ -667,7 +660,7 @@ def main():
     )
 
     # ノード間引き
-    step = max(1, args.node_step)
+    step = node_step
     idx_nodes = np.arange(0, len(fwd_df), step)
 
     if idx_nodes[-1] != len(fwd_df) - 1:
@@ -701,17 +694,18 @@ def main():
         rev_dp, rev_dr
     )
 
-    calc_absolute_constraint_stats(
-        "before optimization forward-vs-reverse absolute correspondence difference",
-        p_fwd_nodes, q_fwd_nodes,
-        p_rev_nodes, q_rev_nodes
-    )
+    if is_roundtrip:
+        calc_absolute_constraint_stats(
+            "before optimization forward-vs-reverse absolute correspondence difference",
+            p_fwd_nodes, q_fwd_nodes,
+            p_rev_nodes, q_rev_nodes
+        )
 
     # virtual loop constraint
     loop_dp = None
     loop_dr = None
 
-    if args.use_loop:
+    if use_loop:
         r_rev_nodes = R.from_quat(q_rev_nodes)
 
         # reverse trajectory が示す「forward終端からforward始点へ戻る相対変換」
@@ -723,9 +717,6 @@ def main():
         print("[INFO] use virtual loop constraint: enabled")
     else:
         print("[INFO] use virtual loop constraint: disabled")
-
-    use_abs = not args.no_abs
-    use_abs_rot = use_abs and (not args.abs_position_only)
 
     print(f"[INFO] use absolute correspondence constraint: {use_abs}")
     print(f"[INFO] use absolute rotation constraint: {use_abs_rot}")
@@ -742,18 +733,18 @@ def main():
         rev_dr=rev_dr,
         p_rev_abs=p_rev_nodes,
         q_rev_abs=q_rev_nodes,
-        sigma_fwd_pos=args.sigma_fwd_pos,
+        sigma_fwd_pos=sigma_fwd_pos,
         sigma_fwd_rot=sigma_fwd_rot,
-        sigma_rev_pos=args.sigma_rev_pos,
+        sigma_rev_pos=sigma_rev_pos,
         sigma_rev_rot=sigma_rev_rot,
         use_abs=use_abs,
         use_abs_rot=use_abs_rot,
-        sigma_abs_pos=args.sigma_abs_pos,
+        sigma_abs_pos=sigma_abs_pos,
         sigma_abs_rot=sigma_abs_rot,
-        use_loop=args.use_loop,
+        use_loop=use_loop,
         loop_dp=loop_dp,
         loop_dr=loop_dr,
-        sigma_loop_pos=args.sigma_loop_pos,
+        sigma_loop_pos=sigma_loop_pos,
         sigma_loop_rot=sigma_loop_rot
     )
 
@@ -762,10 +753,11 @@ def main():
     result = least_squares(
         residual_func,
         x0,
-        loss="huber",
-        f_scale=1.0,
-        max_nfev=args.max_nfev,
-        verbose=2
+        method=solver["method"],
+        loss=solver["loss"],
+        f_scale=solver["f_scale"],
+        max_nfev=solver["max_nfev"],
+        verbose=solver["verbose"]
     )
 
     print("[INFO] Optimization finished.")
@@ -798,11 +790,12 @@ def main():
         rev_dp, rev_dr
     )
 
-    calc_absolute_constraint_stats(
-        "after optimization optimized-vs-reverse absolute correspondence difference",
-        p_opt_nodes, q_opt_nodes,
-        p_rev_nodes, q_rev_nodes
-    )
+    if is_roundtrip:
+        calc_absolute_constraint_stats(
+            "after optimization optimized-vs-reverse absolute correspondence difference",
+            p_opt_nodes, q_opt_nodes,
+            p_rev_nodes, q_rev_nodes
+        )
 
     # 最適化ノードから全forward時刻へ補間
     p_opt_all, q_opt_all = interpolate_pose(
@@ -857,16 +850,17 @@ def main():
     rel_error_df.to_csv(rel_error_path, index=False)
 
     # 絶対対応誤差CSV
-    abs_error_df = compute_absolute_error_dataframe(
-        t_nodes=t_nodes,
-        p_opt=p_opt_nodes,
-        q_opt=q_opt_nodes,
-        p_rev_abs=p_rev_nodes,
-        q_rev_abs=q_rev_nodes
-    )
+    if is_roundtrip:
+        abs_error_df = compute_absolute_error_dataframe(
+            t_nodes=t_nodes,
+            p_opt=p_opt_nodes,
+            q_opt=q_opt_nodes,
+            p_rev_abs=p_rev_nodes,
+            q_rev_abs=q_rev_nodes
+        )
 
-    abs_error_path = f"{args.output_prefix}_absolute_errors.csv"
-    abs_error_df.to_csv(abs_error_path, index=False)
+        abs_error_path = f"{args.output_prefix}_absolute_errors.csv"
+        abs_error_df.to_csv(abs_error_path, index=False)
 
     # 比較用
     comparison = pd.DataFrame({
@@ -888,11 +882,17 @@ def main():
         axis=1
     )
 
-    comparison["opt_rev_abs_position_error"] = np.linalg.norm(
-        comparison[["p_opt_x", "p_opt_y", "p_opt_z"]].to_numpy()
-        - comparison[["p_rev_corr_x", "p_rev_corr_y", "p_rev_corr_z"]].to_numpy(),
-        axis=1
-    )
+    if is_roundtrip:
+        comparison["opt_rev_abs_position_error"] = np.linalg.norm(
+            comparison[["p_opt_x", "p_opt_y", "p_opt_z"]].to_numpy()
+            - comparison[["p_rev_corr_x", "p_rev_corr_y", "p_rev_corr_z"]].to_numpy(),
+            axis=1
+        )
+
+    if not is_roundtrip:
+        comparison = comparison.drop(
+            columns=["p_rev_corr_x", "p_rev_corr_y", "p_rev_corr_z"]
+        )
 
     comparison_path = f"{args.output_prefix}_comparison.csv"
     comparison.to_csv(comparison_path, index=False)
@@ -901,8 +901,24 @@ def main():
     print(f"       {optimized_path}")
     print(f"       {nodes_path}")
     print(f"       {rel_error_path}")
-    print(f"       {abs_error_path}")
+
+    if is_roundtrip:
+        print(f"       {abs_error_path}")
+        
     print(f"       {comparison_path}")
+
+    # 実際に使用した設定値の保存
+    config_path = f"{args.output_prefix}_config.yaml"
+
+    with open(config_path, "w", encoding="utf-8") as file:
+        yaml.safe_dump(
+            config,
+            file,
+            sort_keys=False,
+            allow_unicode=True
+        )
+
+    print(f"       {config_path}")
 
 
 if __name__ == "__main__":
