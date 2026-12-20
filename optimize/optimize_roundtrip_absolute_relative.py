@@ -1,34 +1,11 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-"""
-同一座標系で接続された往復軌跡（非分割型）を用いて、
-往路 trajectory のみをオフライン最適化するスクリプト。
-
-入力CSVの列:
-timestamp,
-p_w_b_x,p_w_b_y,p_w_b_z,
-q_w_b_x,q_w_b_y,q_w_b_z,q_w_b_w
-
-想定:
-- roundtrip CSV は「往路 + 仮想復路」を1つのrosbagとしてSLAMした /Odometry
-- 往路軌跡と仮想復路軌跡は同一座標系で表される
-- そのため、分割型で使った相対拘束に加え、対応する往復ノード間の絶対拘束を使える
-
-目的関数:
-    forward relative-pose constraint
-  + reverse relative-pose constraint
-  + absolute correspondence constraint
-  + optional virtual loop constraint
-"""
-
 import argparse
 import numpy as np
 import pandas as pd
-
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 from scipy.optimize import least_squares
+from time_alignment import load_time_metadata, restore_original_time
 
 
 REQUIRED_COLUMNS = [
@@ -98,7 +75,7 @@ def split_roundtrip(df, split_time=None, split_index=None):
     return fwd, rev
 
 
-def add_reverse_orig_timestamp(reverse_df, forward_df):
+def add_reverse_orig_timestamp(reverse_df, forward_df, metadata=None):
     """
     roundtrip内のreverse segmentのtimestampを、forwardの元時間軸へ対応づける。
 
@@ -106,7 +83,11 @@ def add_reverse_orig_timestamp(reverse_df, forward_df):
     reverse segmentの終端はforward始点に対応する、という前提で時間を反転する。
     """
     rev = reverse_df.copy()
+    if metadata is not None:
+        rev["orig_timestamp"] = restore_original_time(rev["timestamp"], metadata)
+        return rev.sort_values("orig_timestamp").reset_index(drop=True)
 
+    print("[WARN] No timing metadata: using legacy endpoint scaling")
     f_min = forward_df["timestamp"].min()
     f_max = forward_df["timestamp"].max()
 
@@ -499,6 +480,7 @@ def main():
 
     parser.add_argument("--roundtrip-csv", required=True, help="往路+仮想復路を接続してSLAMした /Odometry CSV")
     parser.add_argument("--output-prefix", default="optimized_roundtrip", help="出力CSVのprefix")
+    parser.add_argument("--time-metadata", help="reverse.bag.json (absolute ROS timestamps)")
 
     parser.add_argument(
         "--split-time",
@@ -614,9 +596,13 @@ def main():
 
     rt_df = load_trajectory_csv(args.roundtrip_csv)
 
+    metadata = load_time_metadata(args.time_metadata) if args.time_metadata else None
+    split_time = args.split_time
+    if metadata is not None and split_time is None and args.split_index is None:
+        split_time = metadata["forward_end_ns"] / 1e9
     fwd_df, rev_raw_df = split_roundtrip(
         rt_df,
-        split_time=args.split_time,
+        split_time=split_time,
         split_index=args.split_index
     )
 
@@ -624,7 +610,8 @@ def main():
 
     rev_df = add_reverse_orig_timestamp(
         reverse_df=rev_raw_df,
-        forward_df=fwd_df
+        forward_df=fwd_df,
+        metadata=metadata
     )
 
     print(f"[INFO] roundtrip samples: {len(rt_df)}")
@@ -653,11 +640,7 @@ def main():
         (fwd_df["orig_timestamp"] <= overlap_max)
     ].reset_index(drop=True)
 
-    rev_df = rev_df[
-        (rev_df["orig_timestamp"] >= overlap_min) &
-        (rev_df["orig_timestamp"] <= overlap_max)
-    ].reset_index(drop=True)
-
+    # Keep the bracketing reverse samples outside the overlap for interpolation.
     if len(fwd_df) < 2 or len(rev_df) < 2:
         raise RuntimeError("forward/reverseの共通時刻範囲が不足しています。")
 

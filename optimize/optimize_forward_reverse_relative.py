@@ -1,34 +1,11 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-"""
-forward trajectory と virtual reverse trajectory を別々に推定したCSVを用いて、
-forward trajectory のみをオフライン最適化するスクリプト。
-
-入力CSVの列:
-timestamp,
-p_w_b_x,p_w_b_y,p_w_b_z,
-q_w_b_x,q_w_b_y,q_w_b_z,q_w_b_w
-
-想定:
-- forward CSV は元rosbagをSLAMして得た /Odometry
-- reverse CSV は reverse-only rosbagをSLAMして得た /Odometry
-- forward と reverse は別々に推定されるため、絶対座標系は一致しない可能性が高い
-- そのため、reverse軌跡は絶対位置姿勢拘束ではなく、相対位置姿勢拘束として用いる
-
-目的関数:
-    forward relative-pose constraint
-  + reverse relative-pose constraint
-  + optional virtual loop constraint
-"""
-
 import argparse
 import numpy as np
 import pandas as pd
-
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 from scipy.optimize import least_squares
+from time_alignment import load_time_metadata, restore_original_time
 
 
 REQUIRED_COLUMNS = [
@@ -63,7 +40,7 @@ def load_trajectory_csv(path):
 
     return df
 
-def add_reverse_orig_timestamp(reverse_df, forward_df, mode):
+def add_reverse_orig_timestamp(reverse_df, forward_df, mode, metadata=None):
     """
     reverse-only bag の /Odometry timestamp を forward の元時間軸へ対応づける。
 
@@ -82,7 +59,10 @@ def add_reverse_orig_timestamp(reverse_df, forward_df, mode):
     r_min = rev["timestamp"].min()
     r_max = rev["timestamp"].max()
 
-    if mode == "invert":
+    if metadata is not None and mode == "invert":
+        rev["orig_timestamp"] = restore_original_time(rev["timestamp"], metadata)
+    elif mode == "invert":
+        print("[WARN] No timing metadata: using legacy endpoint scaling")
         if abs(r_max - r_min) < 1e-9:
             raise RuntimeError("reverse CSVのtimestamp範囲が小さすぎます。")
 
@@ -395,6 +375,7 @@ def main():
     parser.add_argument("--forward-csv", required=True, help="forward /Odometry CSV")
     parser.add_argument("--reverse-csv", required=True, help="reverse-only /Odometry CSV")
     parser.add_argument("--output-prefix", default="optimized_relative", help="出力CSVのprefix")
+    parser.add_argument("--time-metadata", help="reverse.bag.json (absolute ROS timestamps)")
 
     parser.add_argument(
         "--reverse-time-mode",
@@ -482,10 +463,14 @@ def main():
 
     fwd_df = load_trajectory_csv(args.forward_csv)
     rev_raw_df = load_trajectory_csv(args.reverse_csv)
+    metadata = load_time_metadata(args.time_metadata) if args.time_metadata else None
+    if metadata is not None and args.reverse_time_mode == "as_is":
+        parser.error("--time-metadata and --reverse-time-mode as_is are mutually exclusive")
     rev_df = add_reverse_orig_timestamp(
         reverse_df=rev_raw_df,
         forward_df=fwd_df,
-        mode=args.reverse_time_mode
+        mode=args.reverse_time_mode,
+        metadata=metadata
     )
 
     fwd_df["orig_timestamp"] = fwd_df["timestamp"]
@@ -512,11 +497,7 @@ def main():
         (fwd_df["orig_timestamp"] <= overlap_max)
     ].reset_index(drop=True)
 
-    rev_df = rev_df[
-        (rev_df["orig_timestamp"] >= overlap_min) &
-        (rev_df["orig_timestamp"] <= overlap_max)
-    ].reset_index(drop=True)
-
+    # Keep the bracketing reverse samples outside the overlap for interpolation.
     if len(fwd_df) < 2 or len(rev_df) < 2:
         raise RuntimeError("forward/reverseの共通時刻範囲が不足しています。")
 

@@ -4,6 +4,27 @@
 
 非ループ環境では、実際のループ閉じ込みを利用できない場合があります。本リポジトリでは、往路のセンサデータを時間反転して生成した仮想復路を利用し、往路・復路から得られる相対位置姿勢拘束を統合することで、往路軌跡の累積誤差低減を試みます。
 
+## 推奨: 共通の仮想復路rosbagを使用する場合
+
+新しい生成処理で出力される `reverse.bag.json` を
+`--time-metadata` で指定してください。CSVの時刻はROS headerの絶対時刻（秒）を使用します。
+
+```bash
+python3 optimize_forward_reverse_relative.py \
+  --forward-csv forward.csv --reverse-csv reverse.csv \
+  --time-metadata reverse.bag.json --output-prefix results/relative
+
+python3 optimize_roundtrip_absolute_relative.py \
+  --roundtrip-csv roundtrip.csv \
+  --time-metadata reverse.bag.json --output-prefix results/roundtrip
+```
+
+メタデータの時間反転定数 C を使用して、元の時刻を
+`t_forward = C - t_reverse` で復元します。CSVの範囲から伸縮しません。
+非分割型では、分割位置を指定しない場合はメタデータの往路終端時刻を使用します。
+共通時刻範囲で補間しますが、復路の補間に必要な前後のサンプルは保持します。
+以下の従来の時刻伸縮方式は、メタデータのない過去の結果に対する互換処理です。
+
 ## Scripts
 
 | ファイル | 入力 | 主な拘束 | 想定する座標系 |
