@@ -1,5 +1,5 @@
 trajectory:
-  node_step: 5   # 最適化対象ノードの間引き間隔
+  node_step: 1   # 最適化対象ノードの間引き間隔
 
 solver:
   method: trf    # 非線形最小二乗法法の解法
@@ -13,8 +13,8 @@ forward_relative:     # 往路相対拘束
   sigma_rot_deg: 1.0  # 姿勢拘束の標準偏差（deg）
 
 reverse_relative:     # 復路相対拘束
-  sigma_pos: 0.20
-  sigma_rot_deg: 3.0
+  sigma_pos: 0.05
+  sigma_rot_deg: 1.0
 
 absolute:             # 絶対拘束（非分割型のみ使用）
   use_position: true
