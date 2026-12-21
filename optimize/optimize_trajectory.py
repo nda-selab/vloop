@@ -7,6 +7,7 @@ import pandas as pd
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 from scipy.optimize import least_squares
+from scipy.sparse import lil_matrix
 from time_alignment import load_time_metadata, restore_original_time
 
 
@@ -358,6 +359,41 @@ def build_residual_function(
 
     return residual
 
+def build_jacobian_sparsity(n, use_abs, use_abs_rot, use_loop):
+    """
+    各拘束と最適化変数の依存関係から、
+    ヤコビ行列の疎構造を生成する。
+    """
+    abs_dim = (6 if use_abs_rot else 3) if use_abs else 0
+    n_rows = (12 + abs_dim) * (n - 1) + (6 if use_loop else 0)
+    pattern = lil_matrix((n_rows, 6 * (n - 1)), dtype=np.int8)
+
+    def mark(row, size, *nodes):
+        for i in nodes:
+            if i > 0:
+                col = 6 * (i - 1)
+                pattern[row:row + size, col:col + 6] = 1
+
+    row = 0
+
+    # Forward and reverse relative constraints
+    for _ in range(2):
+        for i in range(n - 1):
+            mark(row, 6, i, i + 1)
+            row += 6
+
+    # Absolute correspondence constraints
+    if use_abs:
+        for i in range(1, n):
+            mark(row, abs_dim, i)
+            row += abs_dim
+
+    # Virtual loop constraint
+    if use_loop:
+        mark(row, 6, n - 1, 0)
+        row += 6
+
+    return pattern.tocsr()
 
 def calc_relative_constraint_stats(name, dp_a, dr_a, dp_b, dr_b):
     """
@@ -748,6 +784,27 @@ def main():
         sigma_loop_rot=sigma_loop_rot
     )
 
+    use_sparse = solver.get("sparse_jacobian", False)
+    jac_pattern = None
+
+    if use_sparse:
+        if solver["method"] != "trf":
+            raise ValueError("Sparse Jacobian requires method='trf'")
+
+        jac_pattern = build_jacobian_sparsity(
+            n=len(p_fwd_nodes),
+            use_abs=use_abs,
+            use_abs_rot=use_abs_rot,
+            use_loop=use_loop
+        )
+
+        if jac_pattern.shape != (residual_func(x0).size, x0.size):
+            raise ValueError("Jacobian sparsity shape mismatch")
+
+        print(f"[INFO] Jacobian shape: {jac_pattern.shape}")
+        print(f"[INFO] Jacobian nonzero pattern: {jac_pattern.nnz}")
+
+    print(f"[INFO] sparse Jacobian: {use_sparse}")
     print("[INFO] Start optimization...")
 
     result = least_squares(
@@ -757,7 +814,9 @@ def main():
         loss=solver["loss"],
         f_scale=solver["f_scale"],
         max_nfev=solver["max_nfev"],
-        verbose=solver["verbose"]
+        verbose=solver["verbose"],
+        jac_sparsity=jac_pattern,
+        tr_solver="lsmr" if use_sparse else None
     )
 
     print("[INFO] Optimization finished.")
