@@ -2,10 +2,10 @@ trajectory:
   node_step: 1   # 最適化対象ノードの間引き間隔
 
 solver:
-  method: trf    # 非線形最小二乗法法の解法
-  loss: huber    # 損失関数
-  f_scale: 1.0   # ロバスト損失のスケール
-  max_nfev: 100  # 最大関数評価回数
+  method: trf     # 非線形最小二乗法法の解法
+  loss: huber     # 損失関数
+  f_scale: 1.0    # ロバスト損失のスケール
+  max_nfev: 1000  # 最大関数評価回数
   verbose: 2
   sparse_jacobian: true # 疎ヤコビ行列の使用
 
