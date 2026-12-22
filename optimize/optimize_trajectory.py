@@ -561,6 +561,10 @@ def main():
         config = yaml.safe_load(file)
 
     solver = config["solver"]
+    backend = solver.get("backend", "scipy")
+    if backend not in ("scipy", "gtsam"):
+        raise ValueError(f"Unknown optimization backend: {backend}")
+    solver["backend"] = backend
     fwd_cfg = config["forward_relative"]
     rev_cfg = config["reverse_relative"]
     abs_cfg = config["absolute"]
@@ -596,6 +600,7 @@ def main():
     abs_cfg["use_rotation"] = bool(use_abs_rot)
 
     print(f"[INFO] mode: {args.mode}")
+    print(f"[INFO] backend: {backend}")
     print(f"[INFO] config: {args.config}")
     print(f"[INFO] output prefix: {args.output_prefix}")
 
@@ -784,53 +789,70 @@ def main():
         sigma_loop_rot=sigma_loop_rot
     )
 
-    use_sparse = solver.get("sparse_jacobian", False)
-    jac_pattern = None
+    if backend == "gtsam":
 
-    if use_sparse:
-        if solver["method"] != "trf":
-            raise ValueError("Sparse Jacobian requires method='trf'")
+        from optimize_gtsam import optimize_with_gtsam
 
-        jac_pattern = build_jacobian_sparsity(
-            n=len(p_fwd_nodes),
-            use_abs=use_abs,
-            use_abs_rot=use_abs_rot,
-            use_loop=use_loop
+        print("[INFO] Start GTSAM optimization...")
+
+        p_opt_nodes, q_opt_nodes = optimize_with_gtsam(
+            p_fwd_nodes,
+            q_fwd_nodes,
+            p_rev_nodes,
+            q_rev_nodes,
+            config
         )
 
-        if jac_pattern.shape != (residual_func(x0).size, x0.size):
-            raise ValueError("Jacobian sparsity shape mismatch")
+        print("[INFO] Optimization finished.")
 
-        print(f"[INFO] Jacobian shape: {jac_pattern.shape}")
-        print(f"[INFO] Jacobian nonzero pattern: {jac_pattern.nnz}")
+    else:
+        use_sparse = solver.get("sparse_jacobian", False)
+        jac_pattern = None
 
-    print(f"[INFO] sparse Jacobian: {use_sparse}")
-    print("[INFO] Start optimization...")
+        if use_sparse:
+            if solver["method"] != "trf":
+                raise ValueError("Sparse Jacobian requires method='trf'")
 
-    result = least_squares(
-        residual_func,
-        x0,
-        method=solver["method"],
-        loss=solver["loss"],
-        f_scale=solver["f_scale"],
-        max_nfev=solver["max_nfev"],
-        verbose=solver["verbose"],
-        jac_sparsity=jac_pattern,
-        tr_solver="lsmr" if use_sparse else None
-    )
+            jac_pattern = build_jacobian_sparsity(
+                n=len(p_fwd_nodes),
+                use_abs=use_abs,
+                use_abs_rot=use_abs_rot,
+                use_loop=use_loop
+            )
 
-    print("[INFO] Optimization finished.")
-    print(f"[INFO] success: {result.success}")
-    print(f"[INFO] message: {result.message}")
-    print(f"[INFO] cost: {result.cost:.6f}")
+            if jac_pattern.shape != (residual_func(x0).size, x0.size):
+                raise ValueError("Jacobian sparsity shape mismatch")
 
-    r0 = R.from_quat(q_fwd_nodes)[0]
-    p_opt_nodes, r_opt_nodes = unpack_state(
-        result.x,
-        p_fwd_nodes[0],
-        r0
-    )
-    q_opt_nodes = r_opt_nodes.as_quat()
+            print(f"[INFO] Jacobian shape: {jac_pattern.shape}")
+            print(f"[INFO] Jacobian nonzero pattern: {jac_pattern.nnz}")
+
+        print(f"[INFO] sparse Jacobian: {use_sparse}")
+        print("[INFO] Start optimization...")
+
+        result = least_squares(
+            residual_func,
+            x0,
+            method=solver["method"],
+            loss=solver["loss"],
+            f_scale=solver["f_scale"],
+            max_nfev=solver["max_nfev"],
+            verbose=solver["verbose"],
+            jac_sparsity=jac_pattern,
+            tr_solver="lsmr" if use_sparse else None
+        )
+
+        print("[INFO] Optimization finished.")
+        print(f"[INFO] success: {result.success}")
+        print(f"[INFO] message: {result.message}")
+        print(f"[INFO] cost: {result.cost:.6f}")
+
+        r0 = R.from_quat(q_fwd_nodes)[0]
+        p_opt_nodes, r_opt_nodes = unpack_state(
+            result.x,
+            p_fwd_nodes[0],
+            r0
+        )
+        q_opt_nodes = r_opt_nodes.as_quat()
 
     opt_dp, opt_dr = compute_relative_measurements(
         p_opt_nodes,

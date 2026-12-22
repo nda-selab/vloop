@@ -2,12 +2,22 @@ trajectory:
   node_step: 1   # 最適化対象ノードの間引き間隔
 
 solver:
+  backend: gtsam
+
+  # SciPy
   method: trf     # 非線形最小二乗法法の解法
   loss: huber     # 損失関数
   f_scale: 1.0    # ロバスト損失のスケール
   max_nfev: 1000  # 最大関数評価回数
   verbose: 2
   sparse_jacobian: true # 疎ヤコビ行列の使用
+
+  # GTSAM
+  gtsam:
+    max_iteration: 100
+    relative_error_tol: 1.0e-6
+    absolute_error_tol: 1.0e-8
+    verbosity: SUMMARY
 
 forward_relative:     # 往路相対拘束
   sigma_pos: 0.05     # 位置拘束の標準偏差（m）
