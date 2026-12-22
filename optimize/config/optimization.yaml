@@ -14,7 +14,7 @@ solver:
 
   # GTSAM
   gtsam:
-    max_iteration: 100
+    max_iterations: 100
     relative_error_tol: 1.0e-6
     absolute_error_tol: 1.0e-8
     verbosity: SUMMARY
